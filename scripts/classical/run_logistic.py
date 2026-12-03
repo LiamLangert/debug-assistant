@@ -13,12 +13,19 @@ After the fit, the model picks the five posts. Lines are ranked from the
 traceback only, so the post text does not get mixed into that query. The
 test split is not read. Nothing here rewrites the baseline logs.
 
+Seed 0 on every train bug is the reported fit. Seeds 1, 2, and 3 repeat
+that fit, and each seed also refits on an 80% draw of the train bugs.
+Validation is the same bugs every time. The solver may ignore the seed, so
+the draw is what can move the number.
+
 The fit needs a handful of train projects with a reproduced run and a cached
 repo. One bug is not a training set, so the script stops rather than write
 a model from it.
 """
 
 import json
+import random
+import statistics
 import sys
 from pathlib import Path
 
@@ -36,6 +43,8 @@ RESULTS = ROOT / "results"
 TOP_N = 50  # posts the reranker sees
 KEEP = 5  # posts it hands to the line ranker
 MIN_TRAIN_BUGS = 8
+SEEDS = (0, 1, 2, 3)  # 0 is the reported fit, then three more
+TRAIN_FRACTION = 0.8  # share of train bugs drawn again for each seed
 FEATURES = (
     "bm25",
     "question_overlap",
@@ -159,6 +168,46 @@ def coverage(bugs: list[dict]) -> dict:
     return counts
 
 
+def fit_model(rows: list[dict], seed: int):
+    scaler = StandardScaler()
+    x_train = scaler.fit_transform([row["x"] for row in rows])
+    y_train = [row["y"] for row in rows]
+    model = LogisticRegression(random_state=seed, max_iter=1000, class_weight="balanced")
+    model.fit(x_train, y_train)
+    return scaler, model
+
+
+def score_validation(val_ready: list[dict], scaler, model) -> tuple[list[dict], dict]:
+    judged = []
+    for ready in val_ready:
+        result = rerank(ready, scaler, model)
+        result["project"] = ready["bug"]["project"]
+        result["bug_id"] = ready["bug"]["bug_id"]
+        judged.append(result)
+    summary = base.summarize([{"logistic": row} for row in judged], "logistic")
+    return judged, summary
+
+
+def draw_train(train_ready: list[dict], seed: int) -> list[dict]:
+    """Same validation later. This only drops some train bugs."""
+    rng = random.Random(seed)
+    k = max(MIN_TRAIN_BUGS, int(round(len(train_ready) * TRAIN_FRACTION)))
+    k = min(k, len(train_ready))
+    return rng.sample(train_ready, k)
+
+
+def recall_spread(rows: list[dict]) -> dict:
+    recalls = [row["line_recall@5"] for row in rows if row.get("n")]
+    if not recalls:
+        return {"runs": 0}
+    out = {
+        "runs": len(recalls),
+        "line_recall_mean": round(statistics.mean(recalls), 4),
+        "line_recall_std": round(statistics.stdev(recalls), 4) if len(recalls) > 1 else 0.0,
+    }
+    return out
+
+
 def main() -> None:
     split = json.loads(SPLIT_FILE.read_text())
     posts = base.load_jsonl(base.CORPUS_FILE)
@@ -187,26 +236,44 @@ def main() -> None:
             f"Not fitting. {positives} of {len(examples)} train posts are positive, so there is no split to learn."
         )
 
-    scaler = StandardScaler()
-    x_train = scaler.fit_transform([row["x"] for row in examples])
-    y_train = [row["y"] for row in examples]
-    model = LogisticRegression(random_state=0, max_iter=1000, class_weight="balanced")
-    model.fit(x_train, y_train)
-
-    val_bugs = load_bugs(split["validation"])
-    judged = []
-    for bug in val_bugs:
+    val_ready = []
+    for bug in load_bugs(split["validation"]):
         ready = prepare(bug, posts, post_index)
-        if ready is None:
-            continue
-        result = rerank(ready, scaler, model)
-        result["project"] = bug["project"]
-        result["bug_id"] = bug["bug_id"]
-        judged.append(result)
+        if ready is not None:
+            val_ready.append(ready)
 
-    # base.summarize reads rows that contain the metric dict under a key
-    wrapped = [{"logistic": row} for row in judged]
-    summary = base.summarize(wrapped, "logistic")
+    full_runs = []
+    sample_runs = []
+    seed0 = None
+    for seed in SEEDS:
+        rows = [row for ready in train_ready for row in rows_for(ready)]
+        scaler, model = fit_model(rows, seed)
+        judged, summary = score_validation(val_ready, scaler, model)
+        full_runs.append({"seed": seed, "train_bugs": len(train_ready), **summary})
+        print(f"seed {seed} full train  line Recall@5 "
+              f"{summary.get('line_hits', 0)}/{summary.get('n', 0)}")
+        if seed == 0:
+            seed0 = (scaler, model, judged, summary, rows)
+
+        drawn = draw_train(train_ready, seed)
+        drawn_rows = [row for ready in drawn for row in rows_for(ready)]
+        positives_drawn = sum(row["y"] for row in drawn_rows)
+        if positives_drawn == 0 or positives_drawn == len(drawn_rows):
+            print(f"seed {seed} train draw skipped, no class split")
+            continue
+        scaler_s, model_s = fit_model(drawn_rows, seed)
+        _, summary_s = score_validation(val_ready, scaler_s, model_s)
+        sample_runs.append({
+            "seed": seed,
+            "train_bugs": len(drawn),
+            "fraction": TRAIN_FRACTION,
+            **summary_s,
+        })
+        print(f"seed {seed} {TRAIN_FRACTION:.0%} train  line Recall@5 "
+              f"{summary_s.get('line_hits', 0)}/{summary_s.get('n', 0)}")
+
+    scaler, model, judged, summary, examples = seed0
+    positives = sum(row["y"] for row in examples)
     log = {
         "model": "logistic regression",
         "features": list(FEATURES),
@@ -224,6 +291,13 @@ def main() -> None:
             "positives": positives,
         },
         "validation": summary,
+        "seeds": {
+            "values": list(SEEDS),
+            "full_train": full_runs,
+            "full_train_spread": recall_spread(full_runs),
+            "train_draw": sample_runs,
+            "train_draw_spread": recall_spread(sample_runs),
+        },
         "commit": base.git_head(ROOT),
         "corpus_n": len(posts),
         "bugs": judged,
@@ -235,6 +309,12 @@ def main() -> None:
     if summary["n"]:
         print(f"validation line Recall@5 {summary['line_hits']}/{summary['n']}  "
               f"file Recall@5 {summary['file_hits']}/{summary['n']}  MRR {summary['mrr']:.3f}")
+    full_spread = log["seeds"]["full_train_spread"]
+    draw_spread = log["seeds"]["train_draw_spread"]
+    print(f"seeds {list(SEEDS)} full train  "
+          f"line Recall@5 {full_spread.get('line_recall_mean')} ± {full_spread.get('line_recall_std')}")
+    print(f"seeds {list(SEEDS)} {TRAIN_FRACTION:.0%} train  "
+          f"line Recall@5 {draw_spread.get('line_recall_mean')} ± {draw_spread.get('line_recall_std')}")
     print(f"log -> {out.relative_to(ROOT)}")
 
 

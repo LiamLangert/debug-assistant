@@ -71,7 +71,10 @@ uv run scripts/classical/run_logistic.py
 
 The fit needs reproduced train bugs and a cached repo for each of those
 projects. One train bug is not enough, and the script stops instead of
-writing a model. The number lands in `results/classical_validation.json`.
+writing a model. Seed 0 on the full train set is the reported fit. Seeds
+1, 2, and 3 repeat it, and each seed also refits on an 80% draw of the
+train bugs. Validation stays the whole split. The number and the spread
+land in `results/classical_validation.json`.
 
 ## Deep row
 
