@@ -1,6 +1,6 @@
 """Deep retrieval, function-level units (plus module-level fallback).
 
-    uv run scripts/baseline/run_deep_func.py --split validation
+    uv run scripts/baseline/run_deep_func.py --split validation --seed 0
 
 Instead of ranking individual source lines (thin, and millions of them), we
 parse each file into units -- every function/method is a unit, and the leftover
@@ -13,19 +13,25 @@ Reported:
   unit Recall@5   a fix line falls inside one of the top 5 ranked units
   coverage        fraction of fix lines that live inside SOME unit
 
-Model: all-MiniLM-L6-v2 (frozen). Deterministic.
+The model is frozen and retrieval uses exact cosine similarity, so results are
+deterministic: running with different --seed values gives identical output.
+We set the seed anyway (random, numpy, torch) to document that the spread
+across seeds is 0 by construction, not by luck.
 """
 
 import argparse
 import ast
 import json
 import platform
+import random
 import subprocess
 import sys
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
 
+import numpy as np
+import torch
 from sentence_transformers import SentenceTransformer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +47,14 @@ from parse_bugsinpy import is_test_path  # noqa: E402
 
 MODEL_NAME = "all-MiniLM-L6-v2"
 K = 5
+
+
+def set_seed(seed: int) -> None:
+    """Set all RNG seeds. The pipeline is deterministic, so this does not change
+    the output; it documents that the seed spread is 0."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def chunk_file(name: str, text: str) -> list[tuple[str, int, int, str]]:
@@ -139,8 +153,12 @@ def main():
     ap.add_argument("--split", choices=["train", "validation", "test", "all"], default="validation")
     ap.add_argument("--project")
     ap.add_argument("--bug")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="RNG seed; model is deterministic so this should not change results")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+
+    set_seed(args.seed)
 
     split = json.loads(SPLIT_FILE.read_text())
     projects = (split["train"] + split["validation"] + split["test"]) if args.split == "all" else split[args.split]
@@ -152,7 +170,7 @@ def main():
             if b["project"] in projects and (not args.bug or b["bug_id"] == args.bug)]
     bugs.sort(key=lambda b: (b["project"].lower(), int(b["bug_id"])))
 
-    print(f"loading {MODEL_NAME} ...")
+    print(f"loading {MODEL_NAME} ... (seed {args.seed})")
     model = SentenceTransformer(MODEL_NAME)
     print(f"{len(bugs)} bugs in {args.split}")
 
@@ -197,11 +215,13 @@ def main():
     summary = {"func": summarize_units(rows)}
     log = {
         "split": args.split, "method": "dense-embedding (function-level + module fallback)",
+        "seed": args.seed,
         "coverage": {k: counts[k] for k in ("bugs", "run", "reproduced", "scored")},
         "summary": summary, "commit": git_head(ROOT),
-        "config": {"model": MODEL_NAME, "k": K, "similarity": "cosine",
+        "config": {"model": MODEL_NAME, "k": K, "similarity": "cosine", "seed": args.seed,
                    "unit": "function/method, module-level leftovers as fallback chunks",
-                   "query": "buggy traceback", "search": "non-test .py at the buggy commit"},
+                   "query": "buggy traceback", "search": "non-test .py at the buggy commit",
+                   "determinism": "frozen model + exact cosine; seed does not change output"},
         "python": platform.python_version(),
         "sentence_transformers": version("sentence-transformers"),
         "bugs": rows,
@@ -211,7 +231,7 @@ def main():
     out.write_text(json.dumps(log, indent=2) + "\n")
 
     c = log["coverage"]
-    print(f"\n{c['scored']} scored of {c['bugs']} bugs")
+    print(f"\n{c['scored']} scored of {c['bugs']} bugs (seed {args.seed})")
     s = summary["func"]
     if s["n"]:
         print(f"  func  unit Recall@5 {s['unit_hits']}/{s['n']}  file Recall@5 {s['file_hits']}/{s['n']}  MRR {s['mrr']:.3f}")
