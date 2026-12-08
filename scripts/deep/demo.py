@@ -1,14 +1,18 @@
 """Live demo: paste a traceback, get the top 5 ranked hints.
 
     uv run scripts/deep/demo.py --project scrapy --bug 27
-    uv run scripts/deep/demo.py --project tornado --bug 2 --model bm25
-
-The user-facing view of the Debug Assistant. It takes one bug's real traceback,
-searches the project's source, and shows the top 5 hints a developer would see:
-the file, the function, its line range, and a match score.
+    uv run scripts/deep/demo.py --project tornado --bug 2
+    uv run scripts/deep/demo.py --project scrapy --bug 27 --model bm25
 
 --model deep  : dense function-level retrieval (all-MiniLM-L6-v2)  [default]
---model bm25  : the BM25 baseline, line-level
+--model bm25  : the BM25 keyword baseline, line-level
+
+After the deep hints are shown, the user is asked whether to dismiss them.
+If they dismiss, the system falls back to BM25 keyword search.
+
+Deep scores are cosine similarity (0 to 1). BM25 scores are shown relative to
+the top hit (top = 1.00); they are not probabilities and not comparable to the
+deep scores.
 """
 
 import argparse
@@ -84,11 +88,36 @@ def demo_bm25(query, bug):
     index = BM25Okapi([tokens(t) for _, _, t in lines], k1=K1, b=B)
     scores = index.get_scores(tokens(query))
     order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    top = scores[order[0]] if len(order) and scores[order[0]] > 0 else 1.0
     hits = []
     for i in order[:TOP_K]:
         f, ln, _ = lines[i]
-        hits.append((f, "", f"line {ln}", float(scores[i])))
+        hits.append((f, "", f"line {ln}", float(scores[i]) / top))  # relative to the top hit
     return hits
+
+
+def print_deep(hits):
+    for rank, (f, name, loc, score) in enumerate(hits, 1):
+        where = f"{name}  in  {f}" if name else f"{f}"
+        flag = "   [WEAK MATCH]" if score < WEAK_THRESHOLD else ""
+        print(f"   {rank}. {where}")
+        print(f"      {loc}   (match {score:.2f}){flag}")
+
+
+def print_bm25(hits):
+    for rank, (f, name, loc, score) in enumerate(hits, 1):
+        print(f"   {rank}. {f}")
+        print(f"      {loc}   (keyword score {score:.2f}, relative to top)")
+
+
+def ask_dismiss():
+    """Ask the user whether to dismiss the hints. Returns True if they dismiss."""
+    try:
+        answer = input("\nDo these hints look right? Dismiss them and fall back to "
+                       "keyword search? [y/N]: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 def main():
@@ -103,31 +132,38 @@ def main():
 
     deep = args.model == "deep"
 
+    print("=" * 72)
     print(f"  DEBUG ASSISTANT   |   {args.project} bug {args.bug}   |   {args.model} model")
-    
+    print("=" * 72)
     print("\nTRACEBACK (what the developer pasted):\n")
     for line in query.strip().splitlines()[-12:]:
         print("   " + line)
 
-    
+    print("\n" + "=" * 72)
     print("Searching the codebase ...\n")
-    hits = demo_deep(query, bug) if deep else demo_bm25(query, bug)
 
+    if not deep:
+        hits = demo_bm25(query, bug)
+        print(f"TOP {len(hits)} HINTS:\n")
+        print_bm25(hits)
+        print("\n" + "=" * 72)
+        return
+
+    hits = demo_deep(query, bug)
     print(f"TOP {len(hits)} HINTS:\n")
-    for rank, (f, name, loc, score) in enumerate(hits, 1):
-        where = f"{name}  in  {f}" if name else f"{f}"
-        if deep:
-            flag = "   [WEAK MATCH]" if score < WEAK_THRESHOLD else ""
-            print(f"   {rank}. {where}")
-            print(f"      {loc}   (match {score:.2f}){flag}")
-        else:
-            print(f"   {rank}. {where}")
-            print(f"      {loc}")
+    print_deep(hits)
 
-    if deep and hits and hits[0][3] < WEAK_THRESHOLD:
-        print("\n   Top match is weak. Dismiss these hints and fall back to search.")
+    # ---- the user decides: keep the hints, or dismiss and fall back to BM25 ----
+    if ask_dismiss():
+        print("\n" + "=" * 72)
+        print("Hints dismissed. Nothing was changed. Falling back to BM25 keyword search ...\n")
+        bm25_hits = demo_bm25(query, bug)
+        print(f"TOP {len(bm25_hits)} KEYWORD MATCHES:\n")
+        print_bm25(bm25_hits)
+    else:
+        print("\nHints kept. Open the top function and check it.")
 
-    
+    print("\n" + "=" * 72)
 
 
 if __name__ == "__main__":
