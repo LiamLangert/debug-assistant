@@ -4,28 +4,45 @@ CS6170 Capstone Project - Locates and provides hints for Python bugs
 
 ## Demo
 
-Give it a bug's traceback and it shows the top 5 ranked hints: the file, the
-function, its line range, and a match score.
+Give it a bug's traceback and it shows the top 5 functions most likely to
+contain the bug: file, function name, line range, and a match score.
 
-From a clean checkout (first run also downloads the all-MiniLM-L6-v2 model, ~90 MB):
+From a clean checkout (the first run also downloads the all-MiniLM-L6-v2
+model, about 90 MB):
 
 ```bash
 uv sync
 uv run scripts/data/download_bugsinpy.py
 uv run scripts/data/parse_bugsinpy.py
 
-# a case the system gets right:
+# cache the source for the two demo bugs
 uv run scripts/baseline/checkout_bug.py --project scrapy --bug 27
+uv run scripts/baseline/checkout_bug.py --project tornado --bug 2
+
+# a case the system gets right
 uv run scripts/deep/demo.py --project scrapy --bug 27
 
-# a case the system gets wrong:
-uv run scripts/baseline/checkout_bug.py --project tornado --bug 2
+# a case the system gets wrong
 uv run scripts/deep/demo.py --project tornado --bug 2
 ```
 
-The demo uses dense function-level retrieval (all-MiniLM-L6-v2). Each run reads
-the bug's real traceback from `runs/<project>/<bug_id>.json` and searches the
-project's source at the buggy commit.
+After the hints appear, the demo asks whether they look right. Answer `n` to
+keep them. Answer `y` to dismiss them, and the demo falls back to BM25 keyword
+search over the same code. Nothing in the codebase is changed either way.
+
+Scores: the deep model shows cosine similarity (0 to 1). BM25 scores are shown
+relative to its top hit (top = 1.00). Neither is a calibrated probability, and
+the two are not comparable. A high deep score does not mean the hint is right.
+
+To run the keyword baseline on its own:
+
+```bash
+uv run scripts/deep/demo.py --project scrapy --bug 27 --model bm25
+```
+
+The demo reads each bug's real traceback from `runs/<project>/<bug_id>.json`
+and searches the project's non-test source at the buggy commit. The two demo
+bugs come from the validation split.
 
 ## Smoke test
 
