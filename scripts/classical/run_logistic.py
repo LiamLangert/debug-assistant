@@ -27,6 +27,7 @@ import json
 import random
 import statistics
 import sys
+import time
 from pathlib import Path
 
 from sklearn.linear_model import LogisticRegression
@@ -108,6 +109,7 @@ def prepare(bug: dict, posts: list[dict], post_index):
     repo = base.REPOS / f"{bug['project']}.git"
     if not repo.is_dir():
         return None
+    start = time.perf_counter()
     lines = base.source_lines(bug["project"], bug["buggy_commit"])
     truth = {(c["file"], n) for c in bug["changes"] for n in c["lines"]}
     scores = post_index.get_scores(base.tokens(query))
@@ -121,6 +123,7 @@ def prepare(bug: dict, posts: list[dict], post_index):
             [base.tokens(text) or ["blank"] for _, _, text in lines], k1=base.K1, b=base.B
         ),
         "chosen": [(posts[i], float(scores[i])) for i in order],
+        "prep_seconds": time.perf_counter() - start,  # source, line index, BM25 top 50
     }
 
 
@@ -137,8 +140,20 @@ def rows_for(ready: dict) -> list[dict]:
     return rows
 
 
+def rank_lines(ready: dict) -> None:
+    """Rank lines from the traceback only, once per bug.
+
+    The model does not touch this ranking, so every seed reuses it.
+    Its time goes into the bug's latency.
+    """
+    start = time.perf_counter()
+    ranking = base.ranked(ready["line_index"].get_scores(base.tokens(ready["query"])))
+    ready["line_eval"] = base.evaluate(ranking, ready["lines"], ready["truth"])
+    ready["prep_seconds"] += time.perf_counter() - start
+
+
 def rerank(ready: dict, scaler, model) -> dict:
-    """Pick the top 5 posts. Rank lines from the traceback only."""
+    """Pick the top 5 posts. The line ranking comes from rank_lines."""
     query_tokens = set(base.tokens(ready["query"]))
     scored = []
     for post, bm25_score in ready["chosen"]:
@@ -146,8 +161,7 @@ def rerank(ready: dict, scaler, model) -> dict:
         scored.append((float(model.predict_proba(x)[0, 1]), post))
     scored.sort(key=lambda item: item[0], reverse=True)
     picked = [post for _, post in scored[:KEEP]]
-    ranking = base.ranked(ready["line_index"].get_scores(base.tokens(ready["query"])))
-    judged = base.evaluate(ranking, ready["lines"], ready["truth"])
+    judged = dict(ready["line_eval"])
     judged["posts"] = [post.get("post_id") for post in picked]
     return judged
 
@@ -180,7 +194,9 @@ def fit_model(rows: list[dict], seed: int):
 def score_validation(val_ready: list[dict], scaler, model) -> tuple[list[dict], dict]:
     judged = []
     for ready in val_ready:
+        start = time.perf_counter()
         result = rerank(ready, scaler, model)
+        result["seconds"] = round(ready["prep_seconds"] + time.perf_counter() - start, 3)
         result["project"] = ready["bug"]["project"]
         result["bug_id"] = ready["bug"]["bug_id"]
         judged.append(result)
@@ -229,7 +245,12 @@ def main() -> None:
             f"at least {MIN_TRAIN_BUGS}. The train tracebacks are mostly not in runs/ yet."
         )
 
-    examples = [row for ready in train_ready for row in rows_for(ready)]
+    # Each post's label is a BM25 line search over its bug's repo, the slow part.
+    # Work it out once per bug, and every seed and train draw reuses it.
+    for ready in train_ready:
+        ready["rows"] = rows_for(ready)
+    examples = [row for ready in train_ready for row in ready["rows"]]
+    print(f"train rows ready: {len(examples)} posts from {len(train_ready)} bugs", flush=True)
     positives = sum(row["y"] for row in examples)
     if positives == 0 or positives == len(examples):
         raise SystemExit(
@@ -240,23 +261,25 @@ def main() -> None:
     for bug in load_bugs(split["validation"]):
         ready = prepare(bug, posts, post_index)
         if ready is not None:
+            rank_lines(ready)
             val_ready.append(ready)
+
+    print(f"validation ready: {len(val_ready)} bugs", flush=True)
 
     full_runs = []
     sample_runs = []
     seed0 = None
     for seed in SEEDS:
-        rows = [row for ready in train_ready for row in rows_for(ready)]
-        scaler, model = fit_model(rows, seed)
+        scaler, model = fit_model(examples, seed)
         judged, summary = score_validation(val_ready, scaler, model)
         full_runs.append({"seed": seed, "train_bugs": len(train_ready), **summary})
         print(f"seed {seed} full train  line Recall@5 "
               f"{summary.get('line_hits', 0)}/{summary.get('n', 0)}")
         if seed == 0:
-            seed0 = (scaler, model, judged, summary, rows)
+            seed0 = (scaler, model, judged, summary)
 
         drawn = draw_train(train_ready, seed)
-        drawn_rows = [row for ready in drawn for row in rows_for(ready)]
+        drawn_rows = [row for ready in drawn for row in ready["rows"]]
         positives_drawn = sum(row["y"] for row in drawn_rows)
         if positives_drawn == 0 or positives_drawn == len(drawn_rows):
             print(f"seed {seed} train draw skipped, no class split")
@@ -272,7 +295,7 @@ def main() -> None:
         print(f"seed {seed} {TRAIN_FRACTION:.0%} train  line Recall@5 "
               f"{summary_s.get('line_hits', 0)}/{summary_s.get('n', 0)}")
 
-    scaler, model, judged, summary, examples = seed0
+    scaler, model, judged, summary = seed0
     positives = sum(row["y"] for row in examples)
     log = {
         "model": "logistic regression",
@@ -291,6 +314,7 @@ def main() -> None:
             "positives": positives,
         },
         "validation": summary,
+        "latency": base.latency(judged),
         "seeds": {
             "values": list(SEEDS),
             "full_train": full_runs,
@@ -309,6 +333,7 @@ def main() -> None:
     if summary["n"]:
         print(f"validation line Recall@5 {summary['line_hits']}/{summary['n']}  "
               f"file Recall@5 {summary['file_hits']}/{summary['n']}  MRR {summary['mrr']:.3f}")
+        print(f"median latency {log['latency']['median_s']}s per bug (seed 0)")
     full_spread = log["seeds"]["full_train_spread"]
     draw_spread = log["seeds"]["train_draw_spread"]
     print(f"seeds {list(SEEDS)} full train  "

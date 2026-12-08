@@ -42,8 +42,10 @@ import argparse
 import json
 import platform
 import re
+import statistics
 import subprocess
 import sys
+import time
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -146,6 +148,19 @@ def summarize(rows: list[dict], key: str) -> dict:
     }
 
 
+def latency(rows: list[dict]) -> dict:
+    """Median seconds per bug, from the traceback to its ranked lines.
+
+    Covers reading the source at the buggy commit and indexing or embedding it.
+    One-time setup (corpus, post index, model load) is not counted.
+    """
+    secs = [r["seconds"] for r in rows if "seconds" in r]
+    if not secs:
+        return {"n": 0}
+    return {"n": len(secs), "median_s": round(statistics.median(secs), 3),
+            "max_s": round(max(secs), 3)}
+
+
 def git_head(cwd: Path) -> str:
     r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True)
     return r.stdout.strip()
@@ -241,6 +256,7 @@ def main() -> None:
             print(f"{name}: no traceback in its run file, skipping")
             continue
 
+        start = time.perf_counter()
         lines = source_lines(bug["project"], bug["buggy_commit"])
         truth = {(c["file"], n) for c in bug["changes"] for n in c["lines"]}
         present = {f for f, _, _ in lines}
@@ -273,6 +289,7 @@ def main() -> None:
             # traceback stays, and the five posts are extra terms
             both = f"{query}\n{post_query}"
             row["with_posts"] = evaluate(ranked(line_index.get_scores(tokens(both))), lines, truth)
+        row["seconds"] = round(time.perf_counter() - start, 3)
         counts["scored"] += 1
 
         mark = lambda e: f"line {'hit ' if e['line_hit'] else 'miss'} file {'hit ' if e['file_hit'] else 'miss'}"
@@ -292,6 +309,7 @@ def main() -> None:
         "filter": {"project": args.project, "bug": args.bug},
         "coverage": {k: counts[k] for k in ("bugs", "run", "reproduced", "scored", "with_posts", "with_accepted")},
         "summary": summary,
+        "latency": latency(rows),
         "commit": git_head(ROOT),
         "config": {
             "baseline": "okapi-bm25", "k1": K1, "b": B,
@@ -331,6 +349,8 @@ def main() -> None:
         if s["n"]:
             print(f"  {key:13} line Recall@5 {s['line_hits']}/{s['n']}  file Recall@5 {s['file_hits']}/{s['n']}"
                   f"  MRR {s['mrr']:.3f}")
+    if log["latency"]["n"]:
+        print(f"  median latency {log['latency']['median_s']}s per bug over {log['latency']['n']}")
     print(f"log -> {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
 
 

@@ -26,6 +26,7 @@ import platform
 import random
 import subprocess
 import sys
+import time
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -40,7 +41,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "baseline"))
 sys.path.insert(0, str(ROOT / "scripts" / "data"))
 from run_baseline import (  # noqa: E402
     SPLIT_FILE, BUGS_FILE, RUNS, RESULTS,
-    traceback_query, tokens, git_head, load_jsonl,
+    traceback_query, latency, tokens, git_head, load_jsonl,
 )
 from checkout_bug import file_at  # noqa: E402
 from parse_bugsinpy import is_test_path  # noqa: E402
@@ -192,6 +193,7 @@ def main():
         if not tokens(query):
             row["skipped"] = "no traceback"; continue
 
+        start = time.perf_counter()
         units = source_units(bug["project"], bug["buggy_commit"])
         truth = {(c["file"], n) for c in bug["changes"] for n in c["lines"]}
         covered = sum(any(f == uf and us <= ln <= ue for uf, us, ue, _ in units)
@@ -205,6 +207,7 @@ def main():
         scores = unit_emb @ q_emb
         ranking = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         ranking = [i for i in ranking if scores[i] > 0]
+        row["seconds"] = round(time.perf_counter() - start, 3)
 
         row["func"] = evaluate_units(ranking, units, truth)
         counts["scored"] += 1
@@ -217,7 +220,7 @@ def main():
         "split": args.split, "method": "dense-embedding (function-level + module fallback)",
         "seed": args.seed,
         "coverage": {k: counts[k] for k in ("bugs", "run", "reproduced", "scored")},
-        "summary": summary, "commit": git_head(ROOT),
+        "summary": summary, "latency": latency(rows), "commit": git_head(ROOT),
         "config": {"model": MODEL_NAME, "k": K, "similarity": "cosine", "seed": args.seed,
                    "unit": "function/method, module-level leftovers as fallback chunks",
                    "query": "buggy traceback", "search": "non-test .py at the buggy commit",
@@ -235,6 +238,8 @@ def main():
     s = summary["func"]
     if s["n"]:
         print(f"  func  unit Recall@5 {s['unit_hits']}/{s['n']}  file Recall@5 {s['file_hits']}/{s['n']}  MRR {s['mrr']:.3f}")
+    if log["latency"]["n"]:
+        print(f"  median latency {log['latency']['median_s']}s per bug over {log['latency']['n']}")
     print(f"log -> {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
 
 

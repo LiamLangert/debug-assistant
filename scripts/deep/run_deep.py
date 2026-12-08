@@ -19,6 +19,7 @@ import argparse
 import json
 import platform
 import sys
+import time
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -30,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "baseline"))
 from run_baseline import (  # noqa: E402
     SPLIT_FILE, BUGS_FILE, CORPUS_FILE, RUNS, RESULTS,
-    traceback_query, source_lines, evaluate, summarize,
+    traceback_query, latency, source_lines, evaluate, summarize,
     tokens, git_head, load_jsonl, post_parts,
     K1, B, N_POSTS,
 )
@@ -98,6 +99,7 @@ def main() -> None:
         if not tokens(query):
             row["skipped"] = "no traceback"; continue
 
+        start = time.perf_counter()
         lines = source_lines(bug["project"], bug["buggy_commit"])
         truth = {(c["file"], n) for c in bug["changes"] for n in c["lines"]}
         line_texts = [text for _, _, text in lines]
@@ -115,6 +117,7 @@ def main() -> None:
             query_text = query
 
         row[args.mode] = evaluate(embed_rank(model, query_text, line_texts), lines, truth)
+        row["seconds"] = round(time.perf_counter() - start, 3)
         counts["scored"] += 1
 
         e = row[args.mode]
@@ -125,7 +128,7 @@ def main() -> None:
     log = {
         "split": args.split, "method": f"dense-embedding ({args.mode})",
         "coverage": {k: counts[k] for k in ("bugs", "run", "reproduced", "scored")},
-        "summary": summary, "commit": git_head(ROOT),
+        "summary": summary, "latency": latency(rows), "commit": git_head(ROOT),
         "config": {"model": MODEL_NAME, "k": K, "similarity": "cosine", "mode": args.mode,
                    "posts": "5 StaQC posts via BM25" if use_posts else None,
                    "seeds": "deterministic, spread 0"},
@@ -142,6 +145,8 @@ def main() -> None:
     s = summary[args.mode]
     if s["n"]:
         print(f"  {args.mode}  line Recall@5 {s['line_hits']}/{s['n']}  file Recall@5 {s['file_hits']}/{s['n']}  MRR {s['mrr']:.3f}")
+    if log["latency"]["n"]:
+        print(f"  median latency {log['latency']['median_s']}s per bug over {log['latency']['n']}")
     print(f"log -> {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
 
 
