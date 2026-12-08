@@ -2,6 +2,31 @@
 
 CS6170 Capstone Project - Locates and provides hints for Python bugs
 
+## Demo
+
+Give it a bug's traceback and it shows the top 5 ranked hints: the file, the
+function, its line range, and a match score.
+
+From a clean checkout (first run also downloads the all-MiniLM-L6-v2 model, ~90 MB):
+
+```bash
+uv sync
+uv run scripts/data/download_bugsinpy.py
+uv run scripts/data/parse_bugsinpy.py
+
+# a case the system gets right:
+uv run scripts/baseline/checkout_bug.py --project scrapy --bug 27
+uv run scripts/deep/demo.py --project scrapy --bug 27
+
+# a case the system gets wrong:
+uv run scripts/baseline/checkout_bug.py --project tornado --bug 2
+uv run scripts/deep/demo.py --project tornado --bug 2
+```
+
+The demo uses dense function-level retrieval (all-MiniLM-L6-v2). Each run reads
+the bug's real traceback from `runs/<project>/<bug_id>.json` and searches the
+project's source at the buggy commit.
+
 ## Smoke test
 
 One command. No GPU and no API key. It downloads the pinned BugsInPy commit and a
